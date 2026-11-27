@@ -177,8 +177,8 @@ void Player::setOutput(const AudioOutputConfig &cfg)
     if (!m_pipe) return;                // applied when the pipeline is created (first play)
     const State prev = m_state;
     const qint64 pos = prev != Stopped ? position() : 0;       // relative to the track
+    cancelPending();
     if (m_active) { gst_element_set_state(m_pipe, GST_STATE_NULL); m_active = false; }
-    m_pendingStart = false;
 
     installSink(cfg);
     emit flushed();
@@ -186,11 +186,8 @@ void Player::setOutput(const AudioOutputConfig &cfg)
     if (prev != Stopped) {                                    // re-open with the new sink, resume where we were
         drainBus();
         m_active = true;
-        m_pendingStart = true;
-        m_pendStartMs = m_segStart + pos;
-        m_pendStopMs = m_segStop;
-        m_pendClock.restart();
-        gst_element_set_state(m_pipe, GST_STATE_PAUSED);
+        beginPending(m_segStart + pos, m_segStop);
+        gst_element_set_state(m_pipe, GST_STATE_PLAYING);
     }
 }
 
@@ -200,7 +197,7 @@ void Player::play(const QUrl &url, qint64 startMs, qint64 stopMs)
     const QByteArray uri = url.toEncoded();
     const bool segment = startMs >= 0;                        // a track of a CUE-sheet image
     m_rate = 0;
-    m_pendingStart = false;
+    cancelPending();
     emit flushed();
     if (m_spec) g_object_set(m_spec, "bands", guint(m_specBands), nullptr);
     DBG("play" << url.fileName() << "start" << startMs << "stop" << stopMs << "fast-path-possible"
@@ -227,34 +224,87 @@ void Player::play(const QUrl &url, qint64 startMs, qint64 stopMs)
     m_segStart = segment ? startMs : 0;
     m_segStop = segment ? stopMs : -1;
     g_object_set(m_pipe, "uri", uri.constData(), nullptr);
-    // A CUE track: open the file in PAUSED first, then (when prerolled, see pollBus) seek to the
-    // track and play - so nothing of the beginning of the file is heard.
-    if (gst_element_set_state(m_pipe, segment ? GST_STATE_PAUSED : GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
+    // A CUE track from a closed pipeline: start playing muted, seek to the track when data flows
+    // (see advancePending) - the beginning of the file is not heard.
+    if (segment) beginPending(startMs, stopMs);
+    if (gst_element_set_state(m_pipe, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
+        cancelPending();
         emit errorMessage(tr("Cannot play %1").arg(url.toString()));
         gst_element_set_state(m_pipe, GST_STATE_NULL);
         setState(Stopped);
         return;
     }
     m_active = true;
-    if (segment) {
-        m_pendingStart = true;
-        m_pendStartMs = startMs;
-        m_pendStopMs = stopMs;
-        m_pendClock.restart();
-    }
     setState(Playing);
 }
 
-void Player::startPending()
+void Player::beginPending(qint64 startMs, qint64 stopMs)
 {
-    m_pendingStart = false;
-    DBG("prerolled after" << m_pendClock.elapsed() << "ms, seeking to" << m_pendStartMs);
-    if (!seekAbsolute(m_pendStartMs, m_pendStopMs) && m_pendStartMs > 0) {
-        emit errorMessage(tr("Cannot seek to the start of the track"));
+    m_pend = PendWaitFlow;
+    m_seekTries = 0;
+    m_pendStartMs = startMs;
+    m_pendStopMs = stopMs;
+    m_pendClock.restart();
+    g_object_set(m_pipe, "mute", TRUE, nullptr);              // nothing of the file's beginning is heard
+    DBG("start pending: seek to" << startMs << "->" << stopMs << "when data flows");
+}
+
+void Player::cancelPending()
+{
+    if (m_pend == PendNone) return;
+    m_pend = PendNone;
+    if (m_pipe) g_object_set(m_pipe, "mute", FALSE, nullptr);
+}
+
+void Player::advancePending()
+{
+    const qint64 el = m_pendClock.elapsed();
+    GstState cur = GST_STATE_VOID_PENDING, pend = GST_STATE_VOID_PENDING;
+    const GstStateChangeReturn r = gst_element_get_state(m_pipe, &cur, &pend, 0);
+    if (r == GST_STATE_CHANGE_FAILURE) {                      // the ERROR message on the bus gives the reason
+        DBG("pending: state change failed");
+        cancelPending();
+        return;
+    }
+
+    if (m_pend == PendWaitFlow) {
+        const qint64 raw = rawPosition();
+        // Data flows: the pipeline plays and the sink position advances (or the user paused meanwhile).
+        const bool flowing = (r == GST_STATE_CHANGE_SUCCESS && cur == GST_STATE_PLAYING && raw >= 60)
+                          || (m_state == Paused && r == GST_STATE_CHANGE_SUCCESS && cur == GST_STATE_PAUSED)
+                          || el > 4000;
+        if (el > 15000) {
+            cancelPending();
+            emit errorMessage(tr("Timeout while opening the audio file"));
+            stop();
+            return;
+        }
+        if (!flowing) return;
+        if (seekAbsolute(m_pendStartMs, m_pendStopMs)) {
+            DBG("pending: data flowing after" << el << "ms (state" << cur << "position" << raw << "), seek issued");
+            m_pend = PendWaitArrive;
+            m_pendClock.restart();
+            return;
+        }
+        if (++m_seekTries < 50) return;                       // refused: retry on the next ticks (~1 s)
+        DBG("pending: seek refused" << m_seekTries << "times, giving up");
+        cancelPending();
+        emit errorMessage(tr("Cannot seek to the start of the track (the player refused the seek)"));
         stop();
         return;
     }
-    gst_element_set_state(m_pipe, m_state == Paused ? GST_STATE_PAUSED : GST_STATE_PLAYING);
+
+    // PendWaitArrive: the seek was issued; unmute when the track position has been reached
+    const qint64 raw = rawPosition();
+    const bool arrived = el >= 120 && raw >= m_pendStartMs - 100 && raw < m_pendStartMs + 3000;
+    // The seek call already flushed the old audio, so unmuting is harmless even while a slow accurate
+    // seek into a big image is still running (position not readable yet): do not wait longer than 0.4 s.
+    if (arrived || el > 400) {
+        DBG("pending: track position reached" << raw << "after" << el << "ms - unmuting");
+        const bool wasPaused = m_state == Paused;
+        cancelPending();                                      // unmutes
+        if (wasPaused) gst_element_set_state(m_pipe, GST_STATE_PAUSED);
+    }
 }
 
 void Player::resume()
@@ -275,8 +325,8 @@ void Player::pause()
 
 void Player::stop()
 {
+    cancelPending();
     if (m_pipe) gst_element_set_state(m_pipe, GST_STATE_NULL);
-    m_pendingStart = false;
     m_active = false;
     setState(Stopped);
 }
@@ -341,29 +391,14 @@ void Player::pollBus()
 {
     if (!m_pipe) return;
 
-    if (m_pendingStart) {                     // waiting for the file to be prerolled (non-blocking poll)
-        GstState cur = GST_STATE_VOID_PENDING, pend = GST_STATE_VOID_PENDING;
-        const GstStateChangeReturn r = gst_element_get_state(m_pipe, &cur, &pend, 0);
-        if (r == GST_STATE_CHANGE_FAILURE) {
-            m_pendingStart = false;           // the ERROR message on the bus reports the reason
-        } else if (r == GST_STATE_CHANGE_SUCCESS && cur == GST_STATE_PAUSED) {
-            startPending();
-        } else if (m_pendClock.elapsed() > 10000) {
-            m_pendingStart = false;
-            gst_element_set_state(m_pipe, GST_STATE_NULL);
-            m_active = false;
-            setState(Stopped);
-            emit errorMessage(tr("Timeout while opening the audio file"));
-            return;
-        }
-    }
+    if (m_pend != PendNone) advancePending();   // starting a CUE track / resuming: polled, see advancePending()
 
     GstBus *bus = gst_element_get_bus(m_pipe);
     while (GstMessage *msg = gst_bus_pop(bus)) {
         switch (GST_MESSAGE_TYPE(msg)) {
         case GST_MESSAGE_ELEMENT: {
             const GstStructure *s = gst_message_get_structure(msg);
-            if (!s || m_state == Stopped) break;      // while paused results are still queued (VizDelay holds them)
+            if (!s || m_state == Stopped || m_pend != PendNone) break;   // paused: still queued (VizDelay holds them)
             // stream time of the audio this result describes (middle of its interval)
             guint64 st = 0, du = 0;
             const bool hasT = gst_structure_get_uint64(s, "stream-time", &st);
@@ -397,9 +432,9 @@ void Player::pollBus()
             emit errorMessage(QString::fromUtf8(err ? err->message : "unknown error"));
             if (err) g_error_free(err);
             g_free(dbg);
+            cancelPending();
             gst_element_set_state(m_pipe, GST_STATE_NULL);
             m_active = false;
-            m_pendingStart = false;
             setState(Stopped);
             break;
         }

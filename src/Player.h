@@ -57,7 +57,9 @@ private:
     int sampleRate();
     void drainBus();
     bool seekAbsolute(qint64 startMs, qint64 stopMs);
-    void startPending();
+    void beginPending(qint64 startMs, qint64 stopMs);
+    void advancePending();
+    void cancelPending();
     void installSink(const AudioOutputConfig &cfg);
     bool ensurePipeline();                  // plugins are loaded only when first needed
 
@@ -74,9 +76,14 @@ private:
     qint64 m_segStart = 0, m_segStop = -1;
     bool m_segMode = false;                 // the open file is played as CUE tracks (kept open at EOS)
     bool m_active = false;                  // pipeline is open (PAUSED/PLAYING) with m_uri
-    // The file is opened in PAUSED; when it is prerolled (polled, so the start does not depend on a bus message
-    // to a polling application) we seek to the start position and go on playing.
-    bool m_pendingStart = false;
+    // Starting a CUE track (or resuming after an output change) from a closed pipeline: the file is
+    // started muted and played from its beginning until data really flows - exactly the situation of a
+    // file that is already playing, which accepts the seek - then the seek to the track is issued
+    // (retried if refused) and the sound is unmuted once the track position has been reached.
+    // Everything is polled (pollBus), nothing depends on a particular bus message.
+    enum PendPhase { PendNone, PendWaitFlow, PendWaitArrive };
+    PendPhase m_pend = PendNone;
+    int m_seekTries = 0;
     qint64 m_pendStartMs = 0, m_pendStopMs = -1;
     QElapsedTimer m_pendClock;
     QByteArray m_uri;

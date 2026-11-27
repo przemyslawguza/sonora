@@ -1,3 +1,17 @@
+sonora (1.0.1) unstable; urgency=medium
+
+  * Fix: a CUE track that has to be started while no file is open (a playlist
+    that contains only the .cue, or after the big FLAC entry was removed
+    from the playlist) did not play on some systems, although the same track
+    played when the file was already open. The start now follows the working
+    case: the file is started muted, the seek to the track is issued as soon
+    as data flows (and retried if refused) and the sound is unmuted when the
+    track position has been reached. Failures are reported in the status bar;
+    SONORA_DEBUG=1 logs every step.
+  * Meters and spectrum show nothing during that short muted start.
+
+ -- Your Name <you@example.com>  Fri, 27 Nov 2026 12:00:00 +0100
+
 sonora (1.0.0) unstable; urgency=medium
 
   * First stable release.

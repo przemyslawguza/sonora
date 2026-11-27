@@ -102,7 +102,7 @@ older distributions (e.g. Debian 12 with Qt 6.4) are not tested.
 
 ## Debian package (Debian 13 "trixie", Ubuntu 26.04 LTS)
 
-    ./build-deb.sh            # -> ../sonora_1.0.0_<arch>.deb
+    ./build-deb.sh            # -> ../sonora_1.0.1_<arch>.deb
 
 There is no architecture-specific code: run the same command on an amd64 or arm64 machine / chroot / container
 (`sbuild`, `pbuilder`, or a Docker `arm64v8/debian:trixie` container with QEMU). Cross-compiling with `dpkg-buildpackage -aarm64`
@@ -113,8 +113,9 @@ together with the ALSA, PulseAudio and PipeWire sinks.
 
 ## Troubleshooting
 
-* `SONORA_DEBUG=1 sonora` prints player events (open, pre-roll, seek, EOS, errors) - useful when something does not
-  play.
+* `SONORA_DEBUG=1 sonora 2>&1 | tee sonora.log` prints every player step (open, data flowing, seek and whether it was
+  accepted, track position reached, EOS, errors) - please attach it to a bug report when something does not play.
+  Playback problems are also shown in the status bar.
 * `SONORA_PROFILE=1 sonora` prints start-up timings.
 
 ## Known limitations
