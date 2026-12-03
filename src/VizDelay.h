@@ -14,6 +14,10 @@
 // the audio sink - i.e. what is being played - has reached that time. So the pictures follow the
 // sound whatever the buffering, and a fixed delay is only needed for a remaining offset
 // (Bluetooth speakers, an external amplifier): positive = pictures later, negative = earlier.
+//
+// Gapless playback: when playback moves on to the next FILE, the stream time starts again from 0
+// while results of the new file already arrive ~2 s early. They belong to a new "epoch" and are
+// held back until the sound has really switched (streamChanged() or the sink position jumping back).
 class VizDelay : public QObject
 {
     Q_OBJECT
@@ -28,6 +32,7 @@ public slots:
     void pushSpectrum(const QVector<float> &magnitudeDb, int sampleRate, qint64 streamMs);
     void clear();                                            // seek, new track, stop: queued data is obsolete
     void setPaused(bool paused);                             // nothing is shown while paused; resumes where it was
+    void streamChanged();                                    // the sound has switched to the next file (gapless)
 
 signals:
     void levels(const QVector<double> &peakDb, const QVector<double> &rmsDb);
@@ -40,17 +45,26 @@ private:
     struct Item {
         qint64 streamMs = -1;               // stream time of the audio the data describes (-1: unknown)
         qint64 arrived = 0;                 // wall clock (m_clock) when it arrived
+        int epoch = 0;                      // which file (stream) it belongs to
         QVector<double> peak, rms;
         QVector<float> mag;
         int rate = 0;
     };
-    bool isDue(const Item &it, qint64 now, qint64 pos) const;
-    void enqueue(std::deque<Item> &q, Item &&it);
+    struct Channel {
+        std::deque<Item> q;
+        qint64 lastT = -1;                  // stream time of the last pushed item
+        int pushEpoch = 0;                  // epoch given to new items (bumped when the stream time jumps back)
+        int curEpoch = 0;                   // epoch that may be shown now
+    };
+    bool isDue(const Channel &ch, const Item &it, qint64 now, qint64 pos) const;
+    void enqueue(Channel &ch, Item &&it);
+    void advanceEpoch(Channel &ch);
 
-    std::deque<Item> m_levels, m_spectra;
+    Channel m_levels, m_spectra;
     std::function<qint64()> m_pos;
     QTimer m_timer;
     QElapsedTimer m_clock;
+    qint64 m_lastPos = -1;
     int m_delay = 0;
     bool m_paused = false;
 };

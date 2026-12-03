@@ -51,6 +51,7 @@ private slots:
     void stopPlayback();
     void playFrom(PlaylistWidget *w, int proxyRow);
     void step(int delta);
+    void onAdvanced(quint64 ticket);
     void onStateChanged(Player::State s);
     void onTick();
     void renamePlaylist(int index);
@@ -71,6 +72,9 @@ private:
     void updateTabIcons();
     void refreshIcons();
     void updateNowPlaying();
+    int nextProxyRow(PlaylistWidget *w, int delta) const;      // row (in the shown order) that follows; -1: nothing
+    void updatePrediction(bool starting = false);              // tell the player which track follows (gapless)
+    void schedulePrediction();
     void updateTimeLabel(qint64 posMs, qint64 durMs);
     void updateOutputLabel();
     void applyTheme(bool dark);
@@ -106,6 +110,14 @@ private:
     bool m_showRemaining = false;
     int m_nameCounter = 0;
     int m_errorStreak = 0;
+    struct Predicted {                      // the track the player has been told will follow
+        QPointer<PlaylistWidget> w;
+        int srcRow = -1;
+        quint64 ticket = 0;
+    };
+    Predicted m_pred;
+    quint64 m_ticket = 0;
+    QTimer *m_predictTimer = nullptr;
     QElapsedTimer m_eosClock;               // guard against an endless chain of instantly ending tracks
     int m_eosBurst = 0;
 };

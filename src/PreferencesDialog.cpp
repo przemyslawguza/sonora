@@ -77,8 +77,19 @@ PreferencesDialog::PreferencesDialog(const AppConfig &cfg, QWidget *parent) : QD
     m_customEdit = new QLineEdit;
     m_customEdit->setPlaceholderText(tr("e.g.  alsasink device=hw:1,0     or     pulsesink device=my_sink"));
 
+    m_gapless = new QCheckBox(tr("Gapless playback"));
+    auto *playBox = new QGroupBox(tr("Playback"));
+    auto *playLay = new QVBoxLayout(playBox);
+    playLay->addWidget(m_gapless);
+    playLay->addWidget(note(tr("The track that follows in the PLAYING playlist (respecting filter, sort order, "
+                               "shuffle and repeat) is predicted and prepared in advance, so there is no break "
+                               "between tracks: tracks of one cue image play on without any seek, and a track of "
+                               "another file follows seamlessly, also when the sample rate changes. The Next "
+                               "button plays the prepared track.")));
+
     auto *adv = new QWidget;
     auto *advLay = new QVBoxLayout(adv);
+    advLay->addWidget(playBox);
     auto *tuneBox = new QGroupBox(tr("Buffering"));
     auto *tuneForm = new QFormLayout(tuneBox);
     tuneForm->addRow(tr("Buffer size:"), m_buffer);
@@ -219,6 +230,7 @@ void PreferencesDialog::setConfig(const AppConfig &cfg)
         }
         m_backend->setCurrentIndex(i);
     }
+    m_gapless->setChecked(cfg.gapless);
     m_buffer->setValue(c.bufferMs);
     m_latency->setValue(c.latencyMs);
     m_customEdit->setText(c.customPipeline);
@@ -274,6 +286,7 @@ AppConfig PreferencesDialog::config() const
     a.meter.showScale = m_mScale->isChecked();
     a.meter.truePeak = m_mTrue->isChecked();
     a.meter.sanitize();
+    a.gapless = m_gapless->isChecked();
     a.vizDelayMs = m_vizDelay->value();
     return a;
 }

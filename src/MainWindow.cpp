@@ -95,6 +95,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     m_player = new Player(this);
     m_player->setSpectrumBands(m_cfg.spectrum.fftBands);
     m_player->setTruePeak(m_cfg.meter.truePeak);
+    m_player->setGapless(m_cfg.gapless);
     buildUi();
     setAcceptDrops(true);
 
@@ -103,6 +104,15 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     m_viz->setDelayMs(m_cfg.vizDelayMs);                      // fine-tuning only: sync is automatic
     m_viz->setPositionProvider([this] { return m_player->rawPosition(); });
     connect(m_player, &Player::flushed, m_viz, &VizDelay::clear);
+
+    // gapless playback: the player is told which track of the PLAYING playlist follows
+    m_predictTimer = new QTimer(this);
+    m_predictTimer->setSingleShot(true);
+    m_predictTimer->setInterval(120);
+    connect(m_predictTimer, &QTimer::timeout, this, [this] { updatePrediction(); });
+    connect(m_player, &Player::advanced, this, &MainWindow::onAdvanced);
+    connect(m_repeat,  &QAction::toggled, this, [this] { schedulePrediction(); });
+    connect(m_shuffle, &QAction::toggled, this, [this] { schedulePrediction(); });
     connect(m_player, &Player::levels, m_viz, &VizDelay::pushLevels);
     connect(m_player, &Player::spectrum, m_viz, &VizDelay::pushSpectrum);
     connect(m_viz, &VizDelay::levels, m_meter, &LevelMeter::setLevels);
@@ -456,6 +466,8 @@ void MainWindow::applyConfig(const AppConfig &c)
     m_meter->setConfig(c.meter);
     m_spectrum->setConfig(c.spectrum);
     m_viz->setDelayMs(c.vizDelayMs);
+    m_player->setGapless(c.gapless);
+    schedulePrediction();
     m_player->setSpectrumBands(c.spectrum.fftBands);
     m_player->setTruePeak(c.meter.truePeak);
     if (audioChanged) m_player->setOutput(c.audio);       // keeps the playing position
@@ -491,6 +503,11 @@ PlaylistWidget *MainWindow::createPlaylist(const QString &name, bool activate)
         connect(m, &QAbstractItemModel::rowsInserted, this, [this] { scheduleManagerRefresh(); });
         connect(m, &QAbstractItemModel::rowsRemoved,  this, [this] { scheduleManagerRefresh(); });
         connect(m, &QAbstractItemModel::modelReset,   this, [this] { scheduleManagerRefresh(); });
+        // the playing playlist changed (rows added/removed, filter, sort order): the next track may differ
+        connect(m, &QAbstractItemModel::rowsInserted, this, [this, w] { if (w == m_playing) schedulePrediction(); });
+        connect(m, &QAbstractItemModel::rowsRemoved,  this, [this, w] { if (w == m_playing) schedulePrediction(); });
+        connect(m, &QAbstractItemModel::modelReset,   this, [this, w] { if (w == m_playing) schedulePrediction(); });
+        connect(m, &QAbstractItemModel::layoutChanged, this, [this, w] { if (w == m_playing) schedulePrediction(); });
     }
     connect(w->model(), &QAbstractItemModel::dataChanged, this, [this, w] {
         scheduleManagerRefresh();                       // lengths change while metadata arrives
@@ -848,39 +865,101 @@ void MainWindow::playFrom(PlaylistWidget *w, int proxyRow)
     m_playing = w;
     w->model()->setCurrent(src.row());
     m_viz->clear();                                   // nothing of the previous track may show up late
+    updatePrediction(true);                           // tell the player which track follows BEFORE it starts this one
     m_player->play(target.url, target.startMs, target.stopMs);
     w->view()->scrollTo(pidx);
     updateTabIcons();
     updateNowPlaying();
 }
 
-// Navigation happens inside the *playing* playlist and only through its *filtered*
-// (and possibly sorted) view. If the playing item is not part of the filter, Next
-// starts at the first match, Previous at the last.
+// The row (in the shown, i.e. filtered and sorted, order) that follows the playing one inside the
+// *playing* playlist. Honours shuffle and repeat. If the playing item is not part of the filter,
+// Next starts at the first match, Previous at the last. -1: nothing follows (end of the list).
+int MainWindow::nextProxyRow(PlaylistWidget *w, int delta) const
+{
+    const int n = w->proxy()->rowCount();
+    if (n == 0) return -1;
+
+    const QModelIndex cur = w->proxy()->mapFromSource(w->model()->index(w->model()->current()));
+    if (m_shuffle->isChecked()) {                       // random item of the filtered view
+        if (n == 1) return (cur.isValid() && !m_repeat->isChecked()) ? -1 : 0;
+        int row = QRandomGenerator::global()->bounded(n - 1);
+        if (cur.isValid() && row >= cur.row()) ++row;   // never the same item twice in a row
+        return row;
+    }
+    int row = cur.isValid() ? cur.row() + delta : (delta > 0 ? 0 : n - 1);
+    if (row < 0 || row >= n) {
+        if (!m_repeat->isChecked()) return -1;
+        row = (row + n) % n;
+    }
+    return row;
+}
+
+// Gapless playback: the player is told in advance which track follows - the one that Next / the end
+// of the track will really play - so it can queue it (another file) or just let the file play on
+// (next track of the same cue image). The prediction is renewed whenever the playing playlist, the
+// filter, the sort order, shuffle or repeat change.
+void MainWindow::updatePrediction(bool starting)
+{
+    m_pred = Predicted();
+    PlaylistWidget *w = m_playing.data();
+    if (!w || !m_cfg.gapless || (!starting && m_player->state() == Player::Stopped)) {
+        m_player->clearNext();
+        return;
+    }
+    const int row = nextProxyRow(w, +1);
+    const QModelIndex src = row >= 0 ? w->proxy()->mapToSource(w->proxy()->index(row, 0)) : QModelIndex();
+    if (!src.isValid()) {
+        m_player->clearNext();
+        return;
+    }
+    const PlaylistModel::PlayTarget t = w->model()->playTarget(src.row());   // resolves a cue track if needed
+    if (!t.url.isValid()) {
+        m_player->clearNext();
+        return;
+    }
+    m_pred.w = w;
+    m_pred.srcRow = src.row();
+    m_pred.ticket = ++m_ticket;
+    m_player->setNext(t.url, t.startMs, t.stopMs, m_pred.ticket);
+}
+
+void MainWindow::schedulePrediction()
+{
+    if (m_predictTimer && !m_predictTimer->isActive()) m_predictTimer->start();
+}
+
+// The sound has moved on to the predicted next track without a break (see Player::advanced).
+void MainWindow::onAdvanced(quint64 ticket)
+{
+    PlaylistWidget *w = m_pred.w.data();
+    const int srcRow = m_pred.srcRow;
+    if (!w || ticket != m_pred.ticket || srcRow < 0 || srcRow >= w->model()->rowCount()) return;   // stale
+
+    if (m_playing && m_playing != w) m_playing->model()->setCurrent(-1);
+    m_playing = w;
+    w->model()->setCurrent(srcRow);
+    const QModelIndex pidx = w->proxy()->mapFromSource(w->model()->index(srcRow));
+    if (pidx.isValid()) w->view()->scrollTo(pidx);
+    m_errorStreak = 0;
+    m_viz->streamChanged();                           // another file: its meter/spectrum data may be shown now
+    updateTabIcons();
+    updatePrediction();                               // and the track after this one
+    updateNowPlaying();
+}
+
+// Navigation happens inside the *playing* playlist and only through its *filtered* (and possibly
+// sorted) view. Next plays the track that has been prepared, so what you hear is what was predicted.
 void MainWindow::step(int delta)
 {
     PlaylistWidget *w = m_playing ? m_playing.data() : current();
-    const int n = w->proxy()->rowCount();
-    if (n == 0) { m_player->stop(); return; }
-
-    const QModelIndex cur = w->proxy()->mapFromSource(w->model()->index(w->model()->current()));
-    int row;
-    if (m_shuffle->isChecked()) {                       // random item of the filtered view
-        if (n == 1) {
-            if (cur.isValid() && !m_repeat->isChecked()) { m_player->stop(); return; }
-            row = 0;
-        } else {
-            row = QRandomGenerator::global()->bounded(n - 1);
-            if (cur.isValid() && row >= cur.row()) ++row;   // never the same item twice in a row
-        }
-    } else {
-        row = cur.isValid() ? cur.row() + delta : (delta > 0 ? 0 : n - 1);
+    int row = -1;
+    if (delta > 0 && m_pred.w == w && m_pred.srcRow >= 0 && m_pred.srcRow < w->model()->rowCount()) {
+        const QModelIndex p = w->proxy()->mapFromSource(w->model()->index(m_pred.srcRow));
+        if (p.isValid()) row = p.row();
     }
-
-    if (row < 0 || row >= n) {
-        if (!m_repeat->isChecked()) { m_player->stop(); return; }
-        row = (row + n) % n;
-    }
+    if (row < 0) row = nextProxyRow(w, delta);
+    if (row < 0) { m_player->stop(); return; }
     playFrom(w, row);
 }
 
@@ -931,6 +1010,8 @@ void MainWindow::onStateChanged(Player::State s)
         m_spectrum->release();
     }
     if (s == Player::Stopped) {
+        m_pred = Predicted();
+        m_player->clearNext();
         m_viz->clear();
         m_meter->reset();
         m_spectrum->reset();

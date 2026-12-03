@@ -1,5 +1,6 @@
 #include "Player.h"
 #include <QDebug>
+#include <QMutexLocker>
 #include <algorithm>
 #include <cmath>
 
@@ -62,6 +63,7 @@ bool Player::ensurePipeline()
     if (m_pipe) return true;
     m_pipe = gst_element_factory_make("playbin", "player");
     if (!m_pipe) return false;
+    g_signal_connect(m_pipe, "about-to-finish", G_CALLBACK(&Player::aboutToFinishCb), this);
 
     GError *err = nullptr;
     // "lv" = sample peak, "tp" = peak of the signal oversampled to 192 kHz (>= 4x for 44.1/48 kHz
@@ -178,6 +180,7 @@ void Player::setOutput(const AudioOutputConfig &cfg)
     const State prev = m_state;
     const qint64 pos = prev != Stopped ? position() : 0;       // relative to the track
     cancelPending();
+    dropQueued();
     if (m_active) { gst_element_set_state(m_pipe, GST_STATE_NULL); m_active = false; }
 
     installSink(cfg);
@@ -186,7 +189,7 @@ void Player::setOutput(const AudioOutputConfig &cfg)
     if (prev != Stopped) {                                    // re-open with the new sink, resume where we were
         drainBus();
         m_active = true;
-        beginPending(m_segStart + pos, m_segStop);
+        beginPending(m_segStart + pos, m_gstStop);
         gst_element_set_state(m_pipe, GST_STATE_PLAYING);
     }
 }
@@ -198,17 +201,32 @@ void Player::play(const QUrl &url, qint64 startMs, qint64 stopMs)
     const bool segment = startMs >= 0;                        // a track of a CUE-sheet image
     m_rate = 0;
     cancelPending();
+    dropQueued();
     emit flushed();
     if (m_spec) g_object_set(m_spec, "bands", guint(m_specBands), nullptr);
-    DBG("play" << url.fileName() << "start" << startMs << "stop" << stopMs << "fast-path-possible"
-        << (segment && m_active && uri == m_uri));
+
+    // Gapless: if the predicted next track continues in the same file exactly where this one ends,
+    // GStreamer gets no stop position - the file plays on and the track change is only bookkeeping
+    // (see checkBoundary). Otherwise the stop position makes the track end exactly where it should.
+    qint64 gstStop = stopMs;
+    bool sameFile;
+    {
+        QMutexLocker l(&m_mu);
+        sameFile = m_active && uri == m_uri;
+        if (segment && stopMs >= 0 && m_gapless && m_next.valid && m_next.uri == uri && m_next.startMs == stopMs)
+            gstStop = -1;
+    }
+    DBG("play" << url.fileName() << "start" << startMs << "stop" << stopMs << "gst-stop" << gstStop
+        << "fast-path-possible" << (segment && sameFile));
 
     // Next track of the same image file: only seek, do not close and re-open the file.
-    if (segment && m_active && uri == m_uri) {
+    if (segment && sameFile) {
         m_segStart = startMs;
         m_segStop = stopMs;
+        m_gstStop = gstStop;
         m_segMode = true;
-        if (seekAbsolute(startMs, stopMs)) {
+        m_armed = false;
+        if (seekAbsolute(startMs, gstStop)) {
             gst_element_set_state(m_pipe, GST_STATE_PLAYING);
             setState(Playing);
             return;
@@ -219,14 +237,19 @@ void Player::play(const QUrl &url, qint64 startMs, qint64 stopMs)
     m_active = false;
     drainBus();                                               // drop stale messages
 
-    m_uri = uri;
+    {
+        QMutexLocker l(&m_mu);
+        m_uri = uri;
+    }
     m_segMode = segment;
     m_segStart = segment ? startMs : 0;
     m_segStop = segment ? stopMs : -1;
+    m_gstStop = segment ? gstStop : -1;
+    m_armed = false;
     g_object_set(m_pipe, "uri", uri.constData(), nullptr);
     // A CUE track from a closed pipeline: start playing muted, seek to the track when data flows
     // (see advancePending) - the beginning of the file is not heard.
-    if (segment) beginPending(startMs, stopMs);
+    if (segment) beginPending(startMs, gstStop);
     if (gst_element_set_state(m_pipe, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
         cancelPending();
         emit errorMessage(tr("Cannot play %1").arg(url.toString()));
@@ -236,6 +259,124 @@ void Player::play(const QUrl &url, qint64 startMs, qint64 stopMs)
     }
     m_active = true;
     setState(Playing);
+}
+
+// ------------------------------------------------------------------ gapless playback
+void Player::setNext(const QUrl &url, qint64 startMs, qint64 stopMs, quint64 ticket)
+{
+    QMutexLocker l(&m_mu);
+    m_next.url = url;
+    m_next.uri = url.toEncoded();
+    m_next.startMs = startMs;
+    m_next.stopMs = stopMs;
+    m_next.ticket = ticket;
+    m_next.valid = url.isValid();
+}
+
+void Player::clearNext()
+{
+    QMutexLocker l(&m_mu);
+    m_next.valid = false;
+}
+
+void Player::setGapless(bool on)
+{
+    QMutexLocker l(&m_mu);
+    m_gapless = on;
+    if (!on) m_next.valid = false;
+}
+
+void Player::dropQueued()
+{
+    QMutexLocker l(&m_mu);
+    m_awaitStream = false;
+    m_queued.valid = false;
+}
+
+// playbin emits this about 2 s before the end of the file (in a streaming thread). If the predicted
+// next track is another file that starts at its beginning, hand it over now: playbin then plays it
+// without a break (verified: no discontinuity in running time, also across sample rates).
+void Player::aboutToFinishCb(GstElement *, gpointer self)
+{
+    static_cast<Player *>(self)->onAboutToFinish();
+}
+
+void Player::onAboutToFinish()
+{
+    Next n;
+    {
+        QMutexLocker l(&m_mu);
+        if (!m_gapless || !m_next.valid || m_awaitStream) return;
+        if (m_next.uri == m_uri) return;                      // same file: seek / continuation handle it
+        if (m_next.startMs > 50) return;                      // would need a seek into the middle of a file
+        n = m_next;
+        m_queued = n;
+        m_next.valid = false;
+        m_awaitStream = true;
+    }
+    // the mutex is NOT held while calling into GStreamer from this streaming thread
+    DBG("about-to-finish: queueing" << n.url.fileName());
+    g_object_set(m_pipe, "uri", n.uri.constData(), nullptr);
+}
+
+bool Player::takeQueued(Next &out)
+{
+    QMutexLocker l(&m_mu);
+    if (!m_awaitStream) return false;
+    out = m_queued;
+    m_awaitStream = false;
+    return true;
+}
+
+// The new file has become audible (STREAM_START reaches the sink at that moment, the sink position
+// starts again from 0): from now on the queued track is "the track".
+void Player::completeSwitch(const Next &n)
+{
+    DBG("gapless switch to" << n.url.fileName() << "ticket" << n.ticket);
+    {
+        QMutexLocker l(&m_mu);
+        m_uri = n.uri;
+    }
+    m_segMode = n.startMs >= 0;
+    m_segStart = std::max<qint64>(0, n.startMs);
+    m_segStop = n.stopMs;                                     // watched by position, not enforced by GStreamer
+    m_gstStop = -1;
+    m_armed = false;
+    emit advanced(n.ticket);
+}
+
+// A CUE track without GStreamer stop position: its end is detected by the position of the sound.
+void Player::checkBoundary()
+{
+    const qint64 raw = rawPosition();
+    if (raw < 0) return;
+    if (!m_armed) {                                           // ignore stale positions right after a seek
+        if (raw < m_segStop) m_armed = true;
+        return;
+    }
+    if (raw < m_segStop) return;
+
+    Next n;
+    bool continues = false;
+    {
+        QMutexLocker l(&m_mu);
+        if (m_gapless && m_next.valid && m_next.uri == m_uri && m_next.startMs == m_segStop) {
+            n = m_next;
+            m_next.valid = false;
+            continues = true;
+        }
+    }
+    if (continues) {                                          // next CUE track follows: nothing to do for the sound
+        DBG("track boundary at" << m_segStop << "- continuing with ticket" << n.ticket);
+        m_segStart = n.startMs;
+        m_segStop = n.stopMs;
+        emit advanced(n.ticket);
+        return;
+    }
+    DBG("track end at" << m_segStop << "- no continuation prepared");
+    gst_element_set_state(m_pipe, GST_STATE_PAUSED);          // the file would play on into the next track
+    setState(Stopped);
+    emit endOfStream();
 }
 
 void Player::beginPending(qint64 startMs, qint64 stopMs)
@@ -326,6 +467,7 @@ void Player::pause()
 void Player::stop()
 {
     cancelPending();
+    dropQueued();
     if (m_pipe) gst_element_set_state(m_pipe, GST_STATE_NULL);
     m_active = false;
     setState(Stopped);
@@ -349,7 +491,8 @@ bool Player::seekAbsolute(qint64 startMs, qint64 stopMs)
 void Player::seek(qint64 ms)                // relative to the start of the track
 {
     if (!m_pipe || m_state == Stopped) return;
-    seekAbsolute(m_segStart + std::max<qint64>(0, ms), m_segStop);
+    seekAbsolute(m_segStart + std::max<qint64>(0, ms), m_gstStop);
+    m_armed = false;
 }
 
 void Player::setVolume(double v)
@@ -393,6 +536,22 @@ void Player::pollBus()
 
     if (m_pend != PendNone) advancePending();   // starting a CUE track / resuming: polled, see advancePending()
 
+    if (m_pend == PendNone && m_state == Playing && m_segStop >= 0 && m_gstStop < 0)
+        checkBoundary();                        // end of a CUE track that continues in the same file
+
+    {   // fallback for the audible switch to a queued file: the sink position jumps back to ~0
+        bool awaiting;
+        { QMutexLocker l(&m_mu); awaiting = m_awaitStream; }
+        if (awaiting) {
+            const qint64 raw = rawPosition();
+            Next n;
+            if (raw >= 0 && m_lastRaw > 0 && raw + 1500 < m_lastRaw && takeQueued(n)) completeSwitch(n);
+            m_lastRaw = raw;
+        } else {
+            m_lastRaw = -1;
+        }
+    }
+
     GstBus *bus = gst_element_get_bus(m_pipe);
     while (GstMessage *msg = gst_bus_pop(bus)) {
         switch (GST_MESSAGE_TYPE(msg)) {
@@ -416,8 +575,14 @@ void Player::pollBus()
             }
             break;
         }
+        case GST_MESSAGE_STREAM_START: {                  // a new stream reached the sink: the audible switch
+            Next n;
+            if (takeQueued(n)) completeSwitch(n);
+            break;
+        }
         case GST_MESSAGE_EOS:
             DBG("EOS, position" << position() << "segment mode" << m_segMode);
+            dropQueued();
             if (!m_segMode) {
                 gst_element_set_state(m_pipe, GST_STATE_NULL);
                 m_active = false;
@@ -432,6 +597,7 @@ void Player::pollBus()
             emit errorMessage(QString::fromUtf8(err ? err->message : "unknown error"));
             if (err) g_error_free(err);
             g_free(dbg);
+            dropQueued();
             cancelPending();
             gst_element_set_state(m_pipe, GST_STATE_NULL);
             m_active = false;

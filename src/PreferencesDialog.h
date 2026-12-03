@@ -27,6 +27,7 @@ private:
     void updateEnabled();
     void refreshDevices();
 
+    QCheckBox *m_gapless;
     // audio
     QComboBox *m_backend, *m_device;
     QLabel *m_hint, *m_testStatus;

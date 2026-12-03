@@ -1,3 +1,15 @@
+sonora (1.1.0) unstable; urgency=medium
+
+  * Gapless playback: the next track of the PLAYING playlist is predicted
+    (filter, sort order, shuffle, repeat) and prepared in advance. Contiguous
+    tracks of a cue image play on without a seek (the track change is only
+    bookkeeping, detected by the position of the sound); the next file is
+    queued with playbin's about-to-finish signal and follows without a break,
+    also when the sample rate changes. Meters and spectrum switch with the
+    sound. Preferences > Audio advanced > Gapless playback (default on).
+
+ -- Your Name <you@example.com>  Wed, 02 Dec 2026 12:00:00 +0100
+
 sonora (1.0.1) unstable; urgency=medium
 
   * Fix: a CUE track that has to be started while no file is open (a playlist

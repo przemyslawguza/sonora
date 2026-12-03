@@ -1,5 +1,6 @@
 #pragma once
 #include <QElapsedTimer>
+#include <QMutex>
 #include <QObject>
 #include <QTimer>
 #include <QUrl>
@@ -38,6 +39,14 @@ public slots:
     void setSpectrumBands(int bands);       // FFT resolution, applied from the next track
     void setTruePeak(bool on);              // meter shows inter-sample (true) peaks
 
+    // Gapless playback. The caller predicts the track that follows in the PLAYING playlist and tells it
+    // here (ticket identifies the prediction). If it continues in the same file where the current track
+    // ends, the file simply plays on; if it is another file that starts at its beginning, it is queued in
+    // playbin's about-to-finish signal. advanced(ticket) tells when the sound has really moved on.
+    void setNext(const QUrl &url, qint64 startMs, qint64 stopMs, quint64 ticket);
+    void clearNext();
+    void setGapless(bool on);
+
 signals:
     // streamMs: stream time of the audio the result describes (-1 = unknown). The results arrive
     // long before that audio is played; see VizDelay.
@@ -46,6 +55,7 @@ signals:
     void flushed();                         // seek / new track / output change: queued visual data is obsolete
     void stateChanged(Player::State s);
     void endOfStream();
+    void advanced(quint64 ticket);          // playback moved on to the predicted next track without a break
     void errorMessage(const QString &msg);      // playback problem
     void outputProblem(const QString &msg);     // output selection problem (not a track error)
 
@@ -62,6 +72,20 @@ private:
     void cancelPending();
     void installSink(const AudioOutputConfig &cfg);
     bool ensurePipeline();                  // plugins are loaded only when first needed
+
+    struct Next {
+        QUrl url;
+        QByteArray uri;
+        qint64 startMs = -1, stopMs = -1;
+        quint64 ticket = 0;
+        bool valid = false;
+    };
+    static void aboutToFinishCb(GstElement *pipe, gpointer self);   // runs in a streaming thread
+    void onAboutToFinish();
+    void checkBoundary();
+    bool takeQueued(Next &out);
+    void completeSwitch(const Next &n);
+    void dropQueued();
 
     GstElement *m_pipe = nullptr;
     GstElement *m_spec = nullptr;
@@ -87,6 +111,15 @@ private:
     qint64 m_pendStartMs = 0, m_pendStopMs = -1;
     QElapsedTimer m_pendClock;
     QByteArray m_uri;
+    qint64 m_gstStop = -1;                  // stop position given to GStreamer; -1: none (the end of a CUE track
+                                            // that continues in the same file is watched by position instead)
+    bool m_armed = false;                   // boundary watch armed: the position was seen inside the track
+    qint64 m_lastRaw = -1;
+    mutable QMutex m_mu;                    // guards m_next, m_queued, m_awaitStream, m_gapless, m_uri
+    Next m_next;                            // predicted next track
+    Next m_queued;                          // handed to playbin, waiting for the audible switch
+    bool m_awaitStream = false;
+    bool m_gapless = true;
     State m_state = Stopped;
     QTimer m_poll;
 };

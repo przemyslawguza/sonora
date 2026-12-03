@@ -37,17 +37,20 @@ struct AppConfig
     AudioOutputConfig audio;
     SpectrumConfig spectrum;
     MeterConfig meter;
+    bool gapless = true;          // prepare the next track of the playing playlist: no break between tracks
     int vizDelayMs = 0;           // fine-tuning (ms) for level meters AND spectrum; they are synchronised with the sound automatically
 
     void load(QSettings &s)
     {
         audio.load(s); spectrum.load(s); meter.load(s);
         const AppConfig d;                  // defaults live here only
+        gapless = s.value("playback/gapless", d.gapless).toBool();
         vizDelayMs = std::clamp(s.value("visualisation/delayMs", d.vizDelayMs).toInt(), -500, 4000);
     }
     void save(QSettings &s) const
     {
         audio.save(s); spectrum.save(s); meter.save(s);
+        s.setValue("playback/gapless", gapless);
         s.setValue("visualisation/delayMs", vizDelayMs);
     }
 };

@@ -14,6 +14,10 @@ Homepage: <https://github.com/przemyslawguza/sonora> - License: GPL-3.0-or-later
   they are visible with any theme. Repeat, Shuffle, Previous and Next work inside the *filtered* view of the playing
   playlist.
 * Elapsed / total time; click the time (or View > Show remaining time) for the remaining time.
+* **Gapless playback** (Preferences > Audio advanced, on by default): the track that follows in the *playing*
+  playlist - honouring filter, sort order, shuffle and repeat - is predicted and prepared in advance. Tracks of one cue
+  image play on without any seek; a track of another file that starts at its beginning is queued and follows without
+  a break, also across sample-rate changes. Next plays the prepared track. Meters and spectrum switch with the sound.
 * View > Dark mode.
 
 **Playlists**
@@ -102,7 +106,7 @@ older distributions (e.g. Debian 12 with Qt 6.4) are not tested.
 
 ## Debian package (Debian 13 "trixie", Ubuntu 26.04 LTS)
 
-    ./build-deb.sh            # -> ../sonora_1.0.1_<arch>.deb
+    ./build-deb.sh            # -> ../sonora_1.1.0_<arch>.deb
 
 There is no architecture-specific code: run the same command on an amd64 or arm64 machine / chroot / container
 (`sbuild`, `pbuilder`, or a Docker `arm64v8/debian:trixie` container with QEMU). Cross-compiling with `dpkg-buildpackage -aarm64`
@@ -122,6 +126,8 @@ together with the ALSA, PulseAudio and PipeWire sinks.
 
 * A cue sheet embedded inside a FLAC (`CUESHEET` tag) is not read; use an external `.cue`.
 * No cover art, tag editing, equaliser or ReplayGain.
-* Tracks that are separate files are not played gaplessly (tracks of one cue image switch without re-opening the file).
+* Gapless playback needs the next track to continue in the same file or to start at the beginning of its file. A jump
+  to another position (e.g. shuffle inside one cue image) restarts playback with a short gap, and changing the order
+  of the playlist during the last ~2 s of a track does not change the track that is already queued.
 * The meters and spectrum rely on the sound sink reporting its playback position; if a sink does not, they fall back
   to a plain delay (the fine-tuning offset).
