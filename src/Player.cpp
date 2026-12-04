@@ -337,6 +337,7 @@ void Player::completeSwitch(const Next &n)
         QMutexLocker l(&m_mu);
         m_uri = n.uri;
     }
+    m_rate = 0;                                               // the new file may have another sample rate
     m_segMode = n.startMs >= 0;
     m_segStart = std::max<qint64>(0, n.startMs);
     m_segStop = n.stopMs;                                     // watched by position, not enforced by GStreamer

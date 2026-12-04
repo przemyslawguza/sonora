@@ -1,3 +1,21 @@
+sonora (1.1.1) unstable; urgency=medium
+
+  * Fix: level meters and spectrum analyser at track changes (gapless). The
+    switch from the old to the next file no longer depends on a particular
+    trigger (STREAM_START message or the sink position jumping back): the next
+    file's results wait until the sink position is inside their time line,
+    which cannot happen too early or too late; a stale last result of the old
+    file (the position wraps before it is reached) no longer blocks the new
+    file; an early STREAM_START is only a hint. Verified against a live
+    gapless pipeline with all triggers, with a trigger 1.4 s too early and
+    with none.
+  * The track that playbin queued is found by its ticket, also if shuffle /
+    repeat / the playlist changed after it was queued.
+  * The spectrum frequency axis follows a sample-rate change between files.
+  * SONORA_DEBUG=1 also logs the meter/spectrum switching.
+
+ -- Your Name <you@example.com>  Wed, 02 Dec 2026 18:00:00 +0100
+
 sonora (1.1.0) unstable; urgency=medium
 
   * Gapless playback: the next track of the PLAYING playlist is predicted

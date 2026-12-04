@@ -32,7 +32,7 @@ public slots:
     void pushSpectrum(const QVector<float> &magnitudeDb, int sampleRate, qint64 streamMs);
     void clear();                                            // seek, new track, stop: queued data is obsolete
     void setPaused(bool paused);                             // nothing is shown while paused; resumes where it was
-    void streamChanged();                                    // the sound has switched to the next file (gapless)
+    void streamChanged();                                    // hint: the stream has changed (gapless); never forces anything
 
 signals:
     void levels(const QVector<double> &peakDb, const QVector<double> &rmsDb);
@@ -59,6 +59,7 @@ private:
     bool isDue(const Channel &ch, const Item &it, qint64 now, qint64 pos) const;
     void enqueue(Channel &ch, Item &&it);
     void advanceEpoch(Channel &ch);
+    void tryAdvance(Channel &ch, qint64 pos);
 
     Channel m_levels, m_spectra;
     std::function<qint64()> m_pos;

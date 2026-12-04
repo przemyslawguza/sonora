@@ -920,7 +920,10 @@ void MainWindow::updatePrediction(bool starting)
     }
     m_pred.w = w;
     m_pred.srcRow = src.row();
+    m_pred.url = w->model()->urlAt(src.row());
     m_pred.ticket = ++m_ticket;
+    m_preds.insert(m_pred.ticket, m_pred);
+    while (m_preds.size() > 8) m_preds.remove(*std::min_element(m_preds.keyBegin(), m_preds.keyEnd()));
     m_player->setNext(t.url, t.startMs, t.stopMs, m_pred.ticket);
 }
 
@@ -932,9 +935,20 @@ void MainWindow::schedulePrediction()
 // The sound has moved on to the predicted next track without a break (see Player::advanced).
 void MainWindow::onAdvanced(quint64 ticket)
 {
-    PlaylistWidget *w = m_pred.w.data();
-    const int srcRow = m_pred.srcRow;
-    if (!w || ticket != m_pred.ticket || srcRow < 0 || srcRow >= w->model()->rowCount()) return;   // stale
+    m_viz->streamChanged();                           // hint for the displays (they also detect it themselves)
+
+    // The player may have queued an OLDER prediction than the latest one (shuffle/repeat toggled,
+    // playlist edited meanwhile): find what it queued by its ticket.
+    const Predicted p = m_preds.value(ticket);
+    PlaylistWidget *w = p.w.data();
+    if (!w) return;
+    int srcRow = p.srcRow;
+    if (srcRow < 0 || srcRow >= w->model()->rowCount() || w->model()->urlAt(srcRow) != p.url) {
+        srcRow = -1;                                  // rows moved: look the entry up by its URL
+        for (int r = 0; r < w->model()->rowCount(); ++r)
+            if (w->model()->urlAt(r) == p.url) { srcRow = r; break; }
+    }
+    if (srcRow < 0) return;
 
     if (m_playing && m_playing != w) m_playing->model()->setCurrent(-1);
     m_playing = w;
@@ -942,7 +956,6 @@ void MainWindow::onAdvanced(quint64 ticket)
     const QModelIndex pidx = w->proxy()->mapFromSource(w->model()->index(srcRow));
     if (pidx.isValid()) w->view()->scrollTo(pidx);
     m_errorStreak = 0;
-    m_viz->streamChanged();                           // another file: its meter/spectrum data may be shown now
     updateTabIcons();
     updatePrediction();                               // and the track after this one
     updateNowPlaying();

@@ -1,5 +1,7 @@
 #pragma once
 #include <QElapsedTimer>
+#include <QHash>
+#include <QUrl>
 #include <QMainWindow>
 #include <QPointer>
 #include "Config.h"
@@ -113,9 +115,11 @@ private:
     struct Predicted {                      // the track the player has been told will follow
         QPointer<PlaylistWidget> w;
         int srcRow = -1;
+        QUrl url;
         quint64 ticket = 0;
     };
-    Predicted m_pred;
+    Predicted m_pred;                       // the latest prediction
+    QHash<quint64, Predicted> m_preds;      // recent predictions by ticket: the player may have queued an older one
     quint64 m_ticket = 0;
     QTimer *m_predictTimer = nullptr;
     QElapsedTimer m_eosClock;               // guard against an endless chain of instantly ending tracks
